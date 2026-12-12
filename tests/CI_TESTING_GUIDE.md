@@ -14,27 +14,116 @@ Each hardware platform has three entry points:
 | Platform config | `.github/configs/<platform>.yml` | Image, runner labels, container settings, process count, and test matrix |
 | Platform setup | `.github/scripts/set_env_<platform>.sh` | Runtime variables, dependencies, device validation, and project installation |
 
-The platform workflow calls `.github/workflows/all_tests_common.yml`, which
-loads the platform config and dispatches the reusable unit and functional
+The automatic and requested entrypoints generate a plan and call
+`_platform_pipeline.yml`. Manual platform wrappers also reuse that pipeline.
+It prepares TE-FL and calls `all_tests_common.yml`, which loads the platform
+config and dispatches the reusable unit and functional
 workflows. Platform-specific behavior belongs in the config or setup script;
 the common workflows should not need a new hardware conditional.
+
+The project-facing contract is `.flagcicd/project.yaml`. It owns stage, level,
+logical-group and gate-policy semantics. The planner and validators read this
+file directly; there is no generated catalog to maintain. After editing it, run
+`python .github/scripts/ci/validate_flagcicd_contract.py` and
+`python .github/scripts/ci/validate_unit_group_catalog.py`.
 
 The execution path is:
 
 ```text
-all_tests_<platform>.yml
-  -> all_tests_common.yml
-     -> lint_common.yml
-     -> unit_tests_common.yml
-        -> set_env_<platform>.sh
-        -> tests/test_utils/runners/run_ci_unit_tests.sh
-     -> functional_tests_common.yml
-        -> set_env_<platform>.sh
-        -> tests/functional_tests/shell_test_utils/run_ci_test.sh
+ci.yml / ci-requested.yml
+  -> lint_common.yml
+  -> generate_test_plan.py
+  -> _platform_pipeline.yml (also used by manual platform wrappers)
+     -> prepare TE-FL wheel artifact
+     -> all_tests_common.yml: verify configuration identity and load config
+        -> unit_tests_common.yml
+           -> checkout + set_env_<platform>.sh once per device
+           -> install runtime packages + restore/install TE-FL once
+           -> run_unit_groups.py, in configured group order
+              -> set_env_<platform>.sh (unit_group, no installation)
+              -> tests/test_utils/runners/run_ci_unit_tests.sh
+        -> functional_tests_common.yml
+           -> set_env_<platform>.sh
+           -> tests/functional_tests/shell_test_utils/run_ci_test.sh
+  -> flagcicd_gate.py: verify plan, matrix and platform/device evidence
 ```
 
 Unit tests run before functional tests when both suites are enabled. A failed
-unit matrix prevents the functional matrix from starting.
+unit job prevents the functional matrix from starting.
+
+### Single-runner unit execution
+
+Each platform/device uses one container and one unit job. Checkout, platform
+setup, dynamic dependency installation and TE-FL restoration/installation happen
+once, without dependency wheel snapshots or artifact transfers between test jobs.
+The existing dependency resolution policy and TE-FL build/cache workflow are
+unchanged. There is no new cross-run environment cache or image freshness policy.
+
+Initial setup receives `CI_TEST_SUITE=unit` and `CI_TEST_GROUP=__all__` and installs
+the union of unit-group dependencies. Each group then gets a fresh shell and
+distributed test process, invoking the setup script with `CI_TEST_SUITE=unit_group`
+for lightweight group-specific runtime settings only. Those hooks must not install
+packages. Their environment exports do not propagate to other groups or later
+Actions steps. The container filesystem is shared; tests must still clean up their
+own files and external resources. Processes remaining in the group's process group
+are killed before starting the next group.
+
+Each group retains a 60-minute timeout. Failed or timed-out groups do not prevent
+later groups from running, but any nonzero group result fails the unit job. The job
+has a 12-hour total limit to accommodate sequential groups and setup. There is no
+new retry of tests and no change to assertions, ignore lists, distributed process
+counts or experimental passes.
+
+On GitHub's **Re-run failed jobs**, unit jobs restore a small checkpoint containing
+group results and coverage data. Groups that already passed in the same workflow
+run are skipped; failed, timed-out and unfinished groups run again. Each completed
+group updates the checkpoint, and the workflow attempts to cache it even after a
+failure or cancellation. Missing, evicted or invalid checkpoints fall back to
+running all groups. A hard runner shutdown may prevent saving the checkpoint.
+Only successes with valid per-rank JUnit evidence can be reused; older checkpoints
+without it rerun those groups. Checkpoints are scoped to the run, commit, platform/device and test configuration;
+they are never reused by a new workflow run. Multiple reruns retain prior successes.
+**Re-run all jobs** also reuses successful unit groups; start a new workflow run to
+force all groups to execute again.
+
+Environment setup still runs normally on every attempt. Dependencies may change
+between attempts: this is result reuse, not a frozen environment or container
+snapshot. No automatic test retries are added.
+
+Coverage data is isolated per group. Coverage measures `megatron/plugin/*` and
+`megatron/core/*`; it is core/plugin coverage, not full unit-group coverage.
+The reported denominator leaves out `coverage.omit` in `.flagcicd/project.yaml`
+(sources of groups not onboarded on any platform)
+plus the platform's `test_matrix.unit.coverage_omit` (other vendors' plugin
+directories). Triton kernel functions (`@triton.jit`, `@triton.autotune`,
+`@triton.heuristics`) are excluded from the report as well: their bodies are
+compiled and executed on the device, so coverage.py cannot trace them on any
+platform; the Python launchers that call them remain measured. Omission applies only to reports: collection still measures every
+source file, and an omitted directory returns to the denominator once its entry
+is removed. Percentages are therefore comparable only between runs with the
+same omit lists. The
+coverage artifact retains each completed group's JSON and `unit-results.json`.
+That attestation records `plan_hash`, `expected_groups`, `executed_groups`,
+`missing_groups`, `unexpected_groups`, `status`, and per-group results; the
+platform workflow and final CI gate verify it. Each selected group must provide
+JUnit reports for all configured ranks and phases, consistent testcase counts,
+no failures/errors, and at least one passing test across the group. A normal or
+experimental phase may be empty, but a wholly empty or skipped group cannot pass,
+even when pytest exits zero. A combined
+`coverage-<platform>-<device>-all.json` is sent to FlagCICD. Available reports
+are uploaded even after test failures.
+Each completed group prints `PASS`, `FAIL` or `TIMEOUT` outside its collapsible log
+section, so its result remains visible without expanding test output. The Actions
+summary lists the same status and exit code. Interrupted groups are marked
+`INCOMPLETE`, not passed, and remain eligible for rerun. Reused successes show
+`PASS` with `Previously passed`; their JSON results have `reused: true`. Reused groups retain
+their coverage, while retries replace the failed attempt's coverage. Hardware timing
+and residual cross-group filesystem effects still need validation in the platform
+container.
+
+The unit check is now `unit-<device>` instead of separate `unit-<device>-<group>`
+checks. Before merging, update any branch protection rules that require individual
+group checks; the existing `all_tests_complete` aggregate gate remains unchanged.
 
 ## Platform configuration contract
 
@@ -50,9 +139,8 @@ workflow are:
 | `container_volumes` | Host-to-container mounts |
 | `container_options` | Runtime, device, shared-memory, and security options |
 | `device_types` | Device values used to expand the test matrix |
-| `test_matrix.unit.groups` | Named unit-test paths |
 | `test_matrix.unit.pytest_extra_args` | Additional pytest arguments |
-| `test_matrix.unit.ignored_tests` | Platform-specific file or node exclusions |
+| `test_matrix.unit.ignored_tests` | The only opt-out channel: files, directories, or node IDs excluded on this platform |
 | `test_matrix.functional.train` | Functional and benchmark cases |
 
 `device_types` drives both reusable workflow matrices. Some existing platform
@@ -62,7 +150,7 @@ workflow does not read it. Do not add that field to new configs.
 The setup script receives the suite and distributed process count:
 
 ```text
-CI_TEST_SUITE=unit|functional|build
+CI_TEST_SUITE=unit|unit_group|functional|build
 CI_NPROC_PER_NODE=<positive integer>
 ```
 
@@ -89,7 +177,9 @@ silently replace that stack with packages from public PyPI.
 ## Adding a unit test
 
 There is no separate unit-test registry. A test enters CI when pytest discovers
-its name and a unit group in the target platform config selects its path.
+its name and the logical group that owns its directory is executed by the target
+platform. Test paths are declared once, in `.flagcicd/project.yaml`; a platform
+config can only opt a group out.
 
 Put the test under `tests/unit_tests/` in the directory that owns the behavior.
 Name files `test_*.py`, functions and methods `test_*`, and classes `Test*`.
@@ -101,26 +191,27 @@ unrelated root-level file.
 The complete unit-test selection path is:
 
 ```text
-.github/configs/<platform>.yml
-  test_matrix.unit.groups[].path
-    -> all_tests_common.yml reads the groups
-    -> unit_tests_common.yml creates one job per device and group
-    -> CI_TEST_PATH=<group path>
-    -> run_ci_unit_tests.sh expands paths and platform exclusions
+.flagcicd/project.yaml test_groups[].test_targets   # the only scope declaration
+  -> ignored_tests in .github/configs/<platform>.yml      # the only opt-out
+    -> resolve_unit_groups.py builds the platform's execution groups
+    -> all_tests_common.yml publishes the resolved groups
+    -> unit_tests_common.yml creates one job per device
+    -> run_unit_groups.py iterates the configured groups in that job
+    -> CI_TEST_PATH=<resolved catalog paths>
+    -> run_ci_unit_tests.sh expands paths and applies ignores
     -> torch.distributed.run starts CI_NPROC_PER_NODE processes
     -> every rank runs the same pytest selection
 ```
 
+`paths` (implementation code) decides when a group is triggered; `test_targets`
+(test code) decides what it runs. Keeping them apart means adding or moving a
+test file never silently widens the trigger set, and changing a trigger path
+never changes what executes.
+
 For example, a new file at
-`tests/unit_tests/models/test_my_model.py` is automatically selected when the
-platform contains:
-
-```yaml
-- name: models
-  path: tests/unit_tests/models/
-```
-
-No workflow edit is needed in that case. The common directory mapping is:
+`tests/unit_tests/models/test_my_model.py` is automatically selected because the
+`models` group already declares that directory. Nothing is registered per
+platform. The common directory mapping is:
 
 | Test location | Group |
 | --- | --- |
@@ -132,30 +223,80 @@ No workflow edit is needed in that case. The common directory mapping is:
 | `tests/unit_tests/pipeline_parallel/` | `pipeline_parallel` |
 | `tests/unit_tests/data/` | `data` |
 | `tests/unit_tests/fusions/` | `fusions` |
-| `export/`, `post_training/`, `tokenizers/`, `utils/` | `others` |
+| `tests/unit_tests/transformer/` | `transformer` (CUDA only today) |
+| `post_training/`, `tokenizers/`, `utils/` | `others` |
 
-The platform config remains authoritative. A platform may omit a complete
-group when its runtime cannot execute that boundary. A root glob such as
-`tests/unit_tests/test_*.py` also does not include tests in subdirectories.
+Other directories under `tests/unit_tests/` have logical groups in the routing
+catalog but are not onboarded on any platform yet. Each platform lists their whole
+`test_targets` in `ignored_tests` with a `# [not onboarded: ...]` comment. A direct
+source or test change blocks the plan if no selected platform can execute that
+group. No hardware matrix is emitted, and ignored groups do not widen selection.
+Re-enable the affected scope on at least one selected platform to validate the
+change. Shared infrastructure changes still select all executable groups.
 
-If a new top-level directory is not covered, add a unique group to every
-platform config that should run it:
+Plugin tests live under `tests/unit_tests/plugin/`: `framework/` contains plugin
+framework/platform tests and executes as part of `core`; `dsa_kernel/` remains a
+separate logical group with its own onboarding policy. Keep ignores specific to
+the relevant subdirectory so a DSA exclusion cannot disable framework tests.
+Framework tests inherit the shared `tests/unit_tests/conftest.py` fixtures, like
+other unit tests. Their relocation therefore needs validation in the CI runtime
+as well as path/routing checks. Test code is outside the coverage source roots
+and no longer needs an omit entry under `megatron/plugin/`.
+
+The catalog remains authoritative. A platform that cannot execute a group lists
+the group's whole `test_targets` in `ignored_tests` with a reason comment; it
+cannot narrow a path. A root glob such as `tests/unit_tests/test_*.py` also does
+not include tests in subdirectories.
+
+If a new top-level directory is not covered, add it to
+`.flagcicd/project.yaml`. That single edit makes it run on every platform; a
+platform that cannot run it opts out in its own config. Then run both validators
+listed above:
+
+```yaml
+test_groups:            # .flagcicd/project.yaml: the only scope declaration
+  - name: optimizer
+    paths:              # implementation code: what triggers the group
+      - megatron/core/optimizer/
+    test_targets:       # test code: what the group runs
+      - tests/unit_tests/optimizer/
+```
 
 ```yaml
 test_matrix:
   unit:
-    groups:
-      - name: optimizer
-        path: tests/unit_tests/optimizer/
-        description: Optimizer tests
+    ignored_tests:        # .github/configs/<platform>.yml: opt out only
+      # [group opt-out: optimizer] vendor kernels are not onboarded on this runtime
+      - tests/unit_tests/optimizer/
 ```
 
-A group `path` may contain multiple repository-relative paths separated by
-spaces. Directory paths are collected recursively.
+Onboarding is the reverse, and the steps must stay in sync:
+
+1. Delete the group's ignore entries in `.github/configs/<platform>.yml` for
+   every platform that will run it (the `[not onboarded - transition: ...]`
+   comment blocks list them).
+2. Delete the group's source paths from `coverage.omit` in
+   `.flagcicd/project.yaml`; otherwise the tests execute but the sources stay
+   out of the reported coverage denominator. **`coverage.omit` is global**:
+   removing an entry changes every platform's denominator, and platforms that
+   still ignore the group would report a lower percentage without running any
+   fewer tests. Decide the denominator policy first — either onboard the
+   group on every platform that shares the report in the same change, or
+   extend the per-platform omit mechanism (currently limited to vendor plugin
+   directories) before a single-platform onboarding.
+3. Run both validators and the planner suite.
+
+A catalog group's `paths` and `test_targets` may each contain multiple
+repository-relative entries; directories are collected recursively. The contract
+rejects test code in `paths` and implementation code in `test_targets`, and a
+platform config that declares `test_matrix.unit.groups` fails validation, so the
+scope cannot be duplicated again.
 
 Before submitting a new test:
 
-1. Check the group paths in every applicable `.github/configs/<platform>.yml`.
+1. Check the owning group's `test_targets` in `.flagcicd/project.yaml`, then
+   confirm no platform lists the file (or a parent directory of it) in
+   `ignored_tests`.
 2. Run `python3 -m pytest --collect-only <path>` in the platform container.
 3. Check that `test_matrix.unit.ignored_tests` does not exclude the file or
    node ID.
@@ -164,6 +305,101 @@ Before submitting a new test:
 
 Running only `pytest <node>` proves the test can execute, but does not prove CI
 selects it. The group run is the final collection check.
+
+### Logical groups and diff routing
+
+`.flagcicd/project.yaml` owns logical routing and is read directly. Each
+group declares `paths` (implementation code that triggers it) and
+`test_targets` (test code it runs), and may declare an `execution_group` alias
+(for example, `plugin` executes as `core`). An alias must target an existing
+group, and required levels are checked through that effective execution group.
+A platform runs every group except the ones whose whole `test_targets` it lists
+in `ignored_tests`; the entries remove that logical group's scope from the
+execution group that would otherwise collect them. Opting out of an alias
+target stops its aliases too. A group fully ignored on every platform is
+reported as `not_onboarded_groups`. This inventory alone does not block the plan,
+but a direct change to that group requires an executor on a selected platform.
+
+`.github/scripts/ci/generate_test_plan.py` runs in the `generate-matrix` job. It
+combines the catalog, the platform router, and the selected platform configs,
+then publishes `unit-test-plan.json` and an Actions summary. Its execution
+matrix is passed to `ci.yml`, so only the selected execution groups run.
+
+Routing rules:
+
+- Unknown and shared paths expand to every logical group. Shared inputs include
+  `.github/`, `docker/`, `uv.lock`, `pyproject.toml`, `setup.py`, and test
+  infrastructure such as `tests/unit_tests/conftest.py`.
+- Unknown paths produce a diagnostic full fallback plan, but the plan is
+  `blocked` and the fallback is not executed until catalog onboarding is
+  completed. A changed path that matches more than one logical group is a route
+  conflict and also blocks the plan. Catalog paths must be disjoint; the
+  validator rejects any tracked path owned by multiple logical groups.
+- A blocked plan's platform table is labeled diagnostic only. Its rows describe
+  the selected scope and are not executed.
+- Required groups are resolved through `execution_group` aliases. For example, a
+  level requiring `plugin` is satisfied when the platform provides `core`, and
+  fails when the alias target is missing or fully ignored.
+- The plan records `plan_status=ready|partial|blocked`. `ready` means every
+  selected platform executes every configured execution group with no required
+  group missing. `partial` means the run relied on a shared/fallback selection,
+  a non-required unresolved group, or a fallback-excluded group.
+  `selection=all` is a diagnostic full-catalog scope; scheduled nightly runs
+  use `selection=configured` and ignore the diff.
+  `blocked` emits no unit matrix and fails `generate-matrix`.
+- `catalog_completeness` is separate from `plan_status`. Groups not onboarded
+  on any platform are reported in `not_onboarded_groups` and never enter the
+  configured matrix, so they do not block nightly. The Summary distinguishes
+  `Configured matrix: complete|incomplete` from
+  `Logical catalog completeness: full|partial`.
+- The repository contract enables PR `L1`, branch/nightly `L2`, and manual `L2`
+  planning. These levels select required groups, not separate acceptance
+  pipelines or device counts. L0/L3/L4 and release acceptance remain future
+  design work outside runtime configuration until execution and gates exist.
+- Documentation-only changes produce no platform jobs, even when a
+  `platform:<name>` label is present. Labels override routing only for PRs that
+  contain at least one code change; a mixed documentation and code change is
+  routed by its code paths.
+- Renames include both the old and new paths.
+- A group selected on a platform executes, is fully ignored there (reported in
+  the ignored bucket), or is reported as unresolved. An unresolved required
+  group blocks the plan; any other unresolved group makes it `partial`. A
+  selected group is never silently skipped.
+- A directly affected group that no selected platform executes blocks the plan,
+  including groups fully ignored everywhere. Mixed PRs that also change shared
+  infrastructure cannot waive this check. The final evidence gate independently
+  verifies direct-group coverage, even for plans labeled `partial`.
+- Platform ignores do not expand selection. Fully ignored groups are recorded
+  in `ignored`; `fallback_excluded` is retained as an empty schema-v1 field.
+- A missing required group, or a required group that is fully ignored on the
+  platform, blocks the plan. A non-required unresolved group makes the plan
+  `partial`. A platform with no executable groups blocks the plan.
+- `plan_hash` and `expected_unit_groups` are propagated through the platform
+  workflows. The runner attests them in `coverage-report/unit-results.json`, and
+  the final CI gate verifies one hash across all platforms plus exact
+  expected/executed group equality. The `plan_hash` is stable for identical
+  source/base SHAs, configs, and changed files.
+- Managed DooD runners guarantee one job per physical machine. Different
+  machines may run platform/device jobs concurrently. Within a unit job, groups
+  execute sequentially with a runner-enforced 3600-second timeout per attempt.
+  Platform setup verifies available device capacity against `nproc_per_node`.
+  The catalog does not expose resource locks, group parallelism, or inert timeout
+  overrides. Runner deployment must preserve physical-machine exclusivity.
+
+Unit coverage is scoped to `megatron/plugin/` and `megatron/core/` in the
+catalog and the runner. It is core/plugin-line coverage, not full unit-group
+coverage.
+
+Validate the catalog after changing a test directory or a platform unit group:
+
+```bash
+python .github/scripts/ci/validate_unit_group_catalog.py
+```
+
+The validator checks path existence against the git index, dependency
+acyclicity, platform group names, fully ignored groups, required-group
+execution through aliases, tracked-path overlaps between logical
+groups, and that every `tests/unit_tests/` directory has a logical group.
 
 ### Distributed test requirements
 
@@ -380,8 +616,21 @@ Use `source`, not `bash`, for local setup so exported runtime variables remain
 in the current shell. GitHub Actions invokes the script with `bash` because
 `ci_export_env` writes the variables to `GITHUB_ENV` for the next step.
 
-Change `CI_TEST_GROUP` and `CI_TEST_PATH` together to select another group. A
-single test can be selected without changing the script:
+Change `CI_TEST_GROUP` and `CI_TEST_PATH` together to select another group. CI
+derives `CI_TEST_PATH` from `.flagcicd/project.yaml`; print the exact value
+instead of copying a path:
+
+```bash
+python3 .github/scripts/ci/resolve_unit_groups.py \
+  --platform-config .github/configs/hygon.yml --expected '["models"]'
+# [{"name":"models","path":"tests/unit_tests/models/"}]
+
+export CI_TEST_GROUP=models
+export CI_TEST_PATH=tests/unit_tests/models/
+tests/test_utils/runners/run_ci_unit_tests.sh
+```
+
+A single test can be selected without changing the script:
 
 ```bash
 export CI_TEST_GROUP=debug_one_test
@@ -483,6 +732,7 @@ GitHub Actions path.
 2. Add `.github/scripts/set_env_<platform>.sh`. Reuse
    `set_env_common.sh`, preserve the image's vendor packages, and implement the
    `unit`, `functional`, and `build` suite branches that the platform supports.
+   Add an install-free `unit_group` branch (a no-op if no group settings are needed).
 3. Add `.github/workflows/all_tests_<platform>.yml` that calls
    `all_tests_common.yml` with `platform: <platform>`.
 4. Register an online self-hosted runner with every label in `runner_labels`.

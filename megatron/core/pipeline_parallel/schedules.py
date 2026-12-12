@@ -348,7 +348,15 @@ def forward_step_calc_loss(
         if config.calculate_per_token_loss:
             DSAIndexerLossAutoScaler.set_loss_scale(loss_scale)
         else:
-            DSAIndexerLossAutoScaler.set_loss_scale(loss_scale / num_microbatches)
+            ######## FlagScale Begin ########
+            # Packed CSA normalizes by global real tokens; DSA uses a local mean.
+            cp_scale = (
+                (cp_group_size or 1)
+                if config.experimental_attention_variant == "dsv4_hybrid"
+                else 1
+            )
+            DSAIndexerLossAutoScaler.set_loss_scale(loss_scale * cp_scale / num_microbatches)
+            ######## FlagScale End ########
 
     return output_tensor, num_tokens
 
@@ -697,7 +705,9 @@ def forward_backward_no_pipelining(
 
     forward_data_store = []
     input_tensor, output_tensor_grad = None, None
-    total_num_tokens = torch.zeros([], dtype=torch.int, device=cur_platform.device_name())  # FlagScale Modify
+    total_num_tokens = torch.zeros(
+        [], dtype=torch.int, device=cur_platform.device_name()
+    )  # FlagScale Modify
 
     if config.overlap_moe_expert_parallel_comm and not forward_only:
         forward_data_store, total_num_tokens = combined_1f1b_schedule_for_no_pipelining(
@@ -1084,7 +1094,9 @@ def forward_backward_pipelining_with_interleaving(
 
     input_tensors = [[] for _ in range(len(model))]
     output_tensors = [[] for _ in range(len(model))]
-    total_num_tokens = torch.zeros([], dtype=torch.int, device=cur_platform.device_name())  # FlagScale Modify
+    total_num_tokens = torch.zeros(
+        [], dtype=torch.int, device=cur_platform.device_name()
+    )  # FlagScale Modify
 
     forward_data_store = []
     output_tensor_grads = None
@@ -2284,7 +2296,9 @@ def forward_backward_pipelining_without_interleaving(
     # Input, output tensors only need to be saved when doing backward passes
     input_tensors = None
     output_tensors = None
-    total_num_tokens = torch.zeros([], dtype=torch.int, device=cur_platform.device_name())  # FlagScale Modify
+    total_num_tokens = torch.zeros(
+        [], dtype=torch.int, device=cur_platform.device_name()
+    )  # FlagScale Modify
 
     if not forward_only:
         input_tensors = []
